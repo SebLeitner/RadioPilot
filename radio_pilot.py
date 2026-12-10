@@ -1,5 +1,8 @@
+import csv
 import ctypes as C
+from http.client import HTTPException
 import importlib.util
+from io import TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -39,16 +42,9 @@ def squawk(s):
 SETTINGS_FILE = Path(os.environ.get('APPDATA') or Path.home()) / 'RadioPilot' / 'settings.json'
 
 
-# SimConnect SDK receive IDs and facility data type.
-RECV_FACILITY_DATA = 29
-RECV_FACILITY_DATA_END = 30
-FACILITY_FREQUENCY = 3
-AIRPORT_DEFINITION = 100
-COM_SERVICES = ('', 'ATIS', 'MULTICOM', 'UNICOM', 'CTAF', 'Ground', 'Tower',
-                'Clearance', 'Approach', 'Departure', 'Center', 'FSS', 'AWOS',
-                'ASOS', 'CPT', 'GCO')
-DEPARTURE_ORDER = (1, 12, 13, 7, 14, 5, 6, 9, 10, 8)
-ARRIVAL_ORDER = (1, 12, 13, 10, 8, 6, 5, 9, 7, 14)
+OURAIRPORTS_FREQUENCIES_URL = (
+    'https://raw.githubusercontent.com/davidmegginson/ourairports-data/main/airport-frequencies.csv'
+)
 
 
 def fetch_simbrief(account):
@@ -65,6 +61,28 @@ def fetch_simbrief(account):
     if len(airports) < 2 or airports[0][0] != 'Abflug' or airports[1][0] != 'Ziel':
         raise ValueError('Kein gültiger Flugplan gefunden. SimBrief-Konto und OFP prüfen.')
     return airports
+
+
+def fetch_airport_frequencies(airports):
+    frequencies = {icao: set() for icao in airports}
+    columns = {'airport_ident', 'type', 'description', 'frequency_mhz'}
+    with urlopen(OURAIRPORTS_FREQUENCIES_URL, timeout=12) as response:
+        with TextIOWrapper(response, encoding='utf-8-sig', newline='') as rows:
+            reader = csv.DictReader(rows)
+            if not columns.issubset(reader.fieldnames or ()):
+                raise ValueError('Unerwartetes Format der Frequenzdatei.')
+            for row in reader:
+                icao = (row['airport_ident'] or '').strip().upper()
+                if icao not in frequencies:
+                    continue
+                try:
+                    hz = frequency(row['frequency_mhz'] or '')
+                except ValueError:
+                    continue
+                service = (row['type'] or '').strip()
+                description = (row['description'] or '').strip()
+                frequencies[icao].add((service, description, hz))
+    return frequencies
 
 
 def load_settings():
@@ -92,10 +110,6 @@ def load_settings():
 class Sim:
     def __init__(self):
         self.handle = C.c_void_p()
-        self.airport_definition_added = False
-        self.airport_requests = {}
-        self.airport_results = {}
-        self.next_airport_request = 1000
         self.dll = None
         self.events = {}
         self.values = {}
@@ -133,45 +147,6 @@ class Sim:
             try: self.call('Close', self.handle)
             except Exception: pass
         self.handle = C.c_void_p(); self.events.clear(); self.values.clear(); self.last.clear()
-        self.airport_definition_added = False
-        self.airport_requests.clear()
-        self.airport_results.clear()
-
-    def request_airport_frequencies(self, icao):
-        if not self.handle.value:
-            raise RuntimeError('Für COM-Frequenzen zuerst mit MSFS verbinden.')
-        definition = C.c_uint32(AIRPORT_DEFINITION)
-        if not self.airport_definition_added:
-            for field in (b'OPEN AIRPORT', b'N_FREQUENCIES', b'OPEN FREQUENCY',
-                          b'TYPE', b'FREQUENCY', b'CLOSE FREQUENCY', b'CLOSE AIRPORT'):
-                self.call('AddToFacilityDefinition', self.handle, definition, C.c_char_p(field))
-            self.airport_definition_added = True
-        request = self.next_airport_request
-        self.next_airport_request += 1
-        self.call('RequestFacilityData', self.handle, definition, C.c_uint32(request),
-                  C.c_char_p(icao.encode('ascii')), C.c_char_p(b''))
-        self.airport_requests[request] = []
-        return request
-
-    def receive_airport_data(self, kind, data):
-        if len(data) < 16:
-            return
-        request, = struct.unpack_from('<I', data, 12)
-        if request not in self.airport_requests:
-            return
-        if kind == RECV_FACILITY_DATA_END:
-            self.airport_results[request] = self.airport_requests.pop(request)
-        elif len(data) in (45, 48):
-            # The payload follows a C++ bool and two DWORDs. Account for header padding.
-            facility_type, = struct.unpack_from('<I', data, 24)
-            if facility_type != FACILITY_FREQUENCY:
-                return
-            service, hz = struct.unpack_from('<II', data, len(data) - 8)
-            try:
-                frequency(f'{hz // 1000000}.{hz % 1000000:06d}')
-            except ValueError:
-                return
-            self.airport_requests[request].append((service, hz))
 
     def send(self,name,value=0):
         if not self.handle.value: raise RuntimeError('Nicht verbunden.')
@@ -192,8 +167,6 @@ class Sim:
             if typ==3: self.close(); return
             if typ==1 and len(data)>=24:
                 self.errors.append('SimConnect exception: '+str(struct.unpack_from('<III',data,12)))
-            if typ in (RECV_FACILITY_DATA, RECV_FACILITY_DATA_END):
-                self.receive_airport_data(typ, data)
             if typ==8 and len(data)>=48:
                 req=struct.unpack_from('<I',data,12)[0]
                 if 1<=req<=len(self.variables):
@@ -208,7 +181,6 @@ class App:
         self.flight_buttons = []
         self.flight_inbox = Queue()
         self.flight_loading = False
-        self.flight_requests = {}
         self.flight_airports = []
         self.flight_frequencies = None
         self.flight_status = tk.StringVar(value='Letzten Flugplan aus SimBrief laden.')
@@ -407,7 +379,7 @@ class App:
         if not self.simbrief_account and not self.set_simbrief_account():
             return
         self.flight_airports = []
-        self.reset_flight_lookup()
+        self.flight_frequencies = None
         self.flight_loading = True
         self.flight_load_button.configure(state='disabled')
         self.flight_status.set('Flugplan wird aus SimBrief geladen …')
@@ -416,57 +388,42 @@ class App:
 
         def fetch():
             try:
-                self.flight_inbox.put((fetch_simbrief(account), None))
-            except (OSError, ValueError, TypeError, AttributeError) as error:
-                self.flight_inbox.put((None, str(error)))
+                airports = fetch_simbrief(account)
+            except (OSError, HTTPException, ValueError, TypeError, AttributeError) as error:
+                self.flight_inbox.put(('SimBrief', None, str(error)))
+                return
+            self.flight_inbox.put(('SimBrief', airports, None))
+            try:
+                frequencies = fetch_airport_frequencies(icao for _, icao in airports)
+            except (OSError, HTTPException, ValueError, csv.Error) as error:
+                self.flight_inbox.put(('OurAirports', None, str(error)))
+            else:
+                self.flight_inbox.put(('OurAirports', frequencies, None))
 
         Thread(target=fetch, daemon=True).start()
 
-    def check_flight_frequencies(self, now):
-        if self.flight_loading:
-            try:
-                airports, error = self.flight_inbox.get_nowait()
-            except Empty:
-                return
+    def check_flight_frequencies(self):
+        try:
+            source, result, error = self.flight_inbox.get_nowait()
+        except Empty:
+            return
+
+        if source == 'SimBrief' and error is None:
+            self.flight_airports = result
+            self.flight_status.set('SimBrief-Flugplan geladen. Frequenzen werden aus OurAirports geladen …')
+        else:
             self.flight_loading = False
             if self.flight_window is not None:
                 self.flight_load_button.configure(state='normal')
             if error is not None:
-                self.flight_status.set(f'SimBrief: {error}')
-                return
-            self.flight_airports = airports
-            self.flight_status.set('SimBrief-Flugplan geladen. Für COM-Frequenzen mit MSFS verbinden.')
-            self.render_flight_frequencies()
-
-        if not self.flight_airports:
-            return
-        if not self.sim.handle.value:
-            self.reset_flight_lookup()
-            return
-        if self.flight_frequencies is not None:
-            return
-        if not self.flight_requests:
-            try:
-                for icao in dict.fromkeys(icao for _, icao in self.flight_airports):
-                    self.flight_requests[icao] = self.sim.request_airport_frequencies(icao)
-            except (AttributeError, RuntimeError) as error:
-                self.clear_flight_requests()
-                self.flight_frequencies = {}
-                self.flight_status.set(f'SimBrief-Flugplan geladen. MSFS-Flughafendaten: {error}')
-                return
-            self.flight_deadline = now + 8
-            self.flight_status.set('SimBrief-Flugplan geladen. COM-Frequenzen werden aus MSFS geladen …')
-
-        if (all(request in self.sim.airport_results for request in self.flight_requests.values())
-                or now >= self.flight_deadline):
-            self.flight_frequencies = {
-                icao: (set(self.sim.airport_results.get(request, self.sim.airport_requests.get(request, ()))),
-                       request in self.sim.airport_results)
-                for icao, request in self.flight_requests.items()
-            }
-            self.clear_flight_requests()
-            self.flight_status.set('Flugplan von SimBrief · COM-Frequenzen aus MSFS')
-            self.render_flight_frequencies()
+                self.flight_status.set(f'{source}: {error}')
+            else:
+                self.flight_frequencies = result
+                self.flight_status.set(
+                    'Flugplan von SimBrief · Frequenzen aus OurAirports. '
+                    'Übernahme auf COM 1 bei aktiver MSFS-Verbindung.'
+                )
+        self.render_flight_frequencies()
 
     def render_flight_frequencies(self):
         if self.flight_window is None:
@@ -477,37 +434,25 @@ class App:
         for role, icao in self.flight_airports:
             ttk.Label(self.flight_rows, text=f'{role} · {icao}', font=('Segoe UI', 11, 'bold')
                       ).pack(anchor='w', pady=(7, 2))
-            if self.flight_frequencies is None or icao not in self.flight_frequencies:
+            if self.flight_frequencies is None:
                 continue
-            rows, complete = self.flight_frequencies[icao]
-            order = DEPARTURE_ORDER if role == 'Abflug' else ARRIVAL_ORDER
-            priorities = {service: index for index, service in enumerate(order)}
+            rows = self.flight_frequencies.get(icao, ())
             if not rows:
-                text = 'Keine COM-Frequenzen verfügbar' if complete else 'Keine Antwort von MSFS'
-                ttk.Label(self.flight_rows, text=text).pack(anchor='w')
-            for service, hz in sorted(rows, key=lambda row: (priorities.get(row[0], len(order) + row[0]), row[1])):
-                name = (COM_SERVICES[service] if 0 < service < len(COM_SERVICES)
-                        else f'COM {service}' if service else 'COM')
-                button = ttk.Button(self.flight_rows, text=f'{icao}  {name}  {hz / 1e6:.3f}',
+                ttk.Label(self.flight_rows, text='Keine COM-Frequenzen bei OurAirports erfasst.'
+                          ).pack(anchor='w')
+            for service, description, hz in sorted(
+                    rows, key=lambda row: ('ATIS' not in row[0].upper(), row[0].casefold(), row[2], row[1])):
+                line = ttk.Frame(self.flight_rows)
+                line.pack(fill='x', pady=1)
+                name = ' · '.join(dict.fromkeys(part for part in (service, description) if part))
+                text = f'{hz / 1e6:.3f}  {name}'.rstrip()
+                ttk.Label(line, text=text, wraplength=325).pack(side='left', fill='x', expand=True)
+                button = ttk.Button(line, text='Auf COM 1',
                                     command=lambda hz=hz: self.quick_tune(hz, atis=True))
-                button.pack(fill='x', pady=1)
+                button.pack(side='right', padx=(6, 0))
                 self.flight_buttons.append(button)
 
         self.refresh_presets()
-
-    def clear_flight_requests(self):
-        for request in self.flight_requests.values():
-            self.sim.airport_results.pop(request, None)
-            self.sim.airport_requests.pop(request, None)
-        self.flight_requests.clear()
-
-    def reset_flight_lookup(self):
-        if self.flight_requests or self.flight_frequencies is not None:
-            self.clear_flight_requests()
-            self.flight_frequencies = None
-            if self.flight_airports:
-                self.flight_status.set('SimBrief-Flugplan geladen. Für COM-Frequenzen mit MSFS verbinden.')
-                self.render_flight_frequencies()
 
     def edit_atis(self, index):
         dialog = tk.Toplevel(self.root)
@@ -651,14 +596,12 @@ class App:
     def connect(self):
         self.pending.clear()
         self.quick_pending = None
-        self.reset_flight_lookup()
         try: self.sim.connect(); self.note.set('Verbindung geöffnet, warte auf Live-Daten.'); self.logging('Verbindung geöffnet.')
         except Exception as e: self.note.set(str(e)); self.logging(str(e))
     def disconnect(self):
         self.sim.close()
         self.pending.clear()
         self.quick_pending = None
-        self.reset_flight_lookup()
         self.note.set('Getrennt.')
     def send(self,event,value=0):
         try: self.sim.send(event,value); self.logging(f'Gesendet: {event} {value}'); self.note.set('Befehl gesendet. Live-Anzeige zur Kontrolle beachten.'); return True
@@ -704,7 +647,7 @@ class App:
             while self.sim.errors: self.logging(self.sim.errors.pop(0))
         except Exception as e: self.logging(str(e)); self.sim.close()
         try:
-            self.check_flight_frequencies(time.monotonic())
+            self.check_flight_frequencies()
         finally:
             self.root.after(200,self.tick)
     def quit(self): self.sim.close(); self.root.destroy()
