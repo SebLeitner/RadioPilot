@@ -202,24 +202,34 @@ class Sim:
 
 class App:
     def __init__(self,root):
-        self.root=root; self.sim=Sim(); self.status=tk.StringVar(value='Nicht verbunden'); self.note=tk.StringVar(value='MSFS starten, Flug laden, dann Verbinden.'); self.pending={}
+        self.root=root; self.sim=Sim(); self.status=tk.StringVar(value='Nicht verbunden'); self.note=tk.StringVar(value='MSFS starten, Flug laden, dann „MSFS verbinden“ wählen.'); self.pending={}
         quick, self.presets, self.simbrief_account = load_settings()
         self.flight_window = None
         self.flight_buttons = []
         self.flight_inbox = Queue()
         self.flight_loading = False
         self.flight_requests = {}
+        self.flight_airports = []
+        self.flight_frequencies = None
+        self.flight_status = tk.StringVar(value='Letzten Flugplan aus SimBrief laden.')
         self.quick_view = tk.BooleanVar(value=quick)
         self.quick_pending = None
         self.com1_buttons = []
         root.title('RadioPilot 0.1 | FBW A32NX'); root.geometry('780x620'); root.minsize(650,520)
         main=ttk.Frame(root,padding=15); main.pack(fill='both',expand=True)
-        top=ttk.Frame(main); top.pack(fill='x'); ttk.Label(top,text='RadioPilot',font=('Segoe UI',22,'bold')).pack(side='left'); ttk.Button(top,text='Verbinden',command=self.connect).pack(side='right'); ttk.Button(top,text='Trennen',command=self.disconnect).pack(side='right'); ttk.Label(main,textvariable=self.status).pack(anchor='w',pady=6)
+        top = ttk.Frame(main)
+        top.pack(fill='x')
+        ttk.Label(top, text='RadioPilot', font=('Segoe UI', 22, 'bold')).pack(side='left')
+        ttk.Button(top, text='MSFS verbinden', command=self.connect).pack(side='right')
+        ttk.Button(top, text='MSFS trennen', command=self.disconnect).pack(side='right')
+        ttk.Label(main, textvariable=self.status).pack(anchor='w', pady=6)
         toolbar = ttk.Frame(main)
         toolbar.pack(fill='x', pady=(0, 6))
         for label, quick in [('Standard', False), ('Schnelleingabe', True)]:
             ttk.Radiobutton(toolbar, text=label, variable=self.quick_view, value=quick,
                             command=self.change_view).pack(side='left', padx=(0, 10))
+        ttk.Button(toolbar, text='Flugfrequenzen · SimBrief',
+                   command=self.show_flight_frequencies).pack(side='right')
         self.view_area = ttk.Frame(main)
         self.view_area.pack(fill='both', expand=True)
         self.tabs = ttk.Notebook(self.view_area)
@@ -239,7 +249,9 @@ class App:
             self.button(f,'STBY setzen',lambda i=i:self.tune(i,False)).grid(row=1,column=4,padx=3); self.button(f,'ACTIVE setzen',lambda i=i:self.tune(i,True)).grid(row=1,column=5,padx=3)
             if i == 1:
                 self.com1_buttons = self.buttons[first_button:]
-        f=ttk.LabelFrame(panel,text='Transponder',padding=10); f.pack(fill='x',pady=7); self.sq=tk.StringVar(value='----'); ttk.Label(f,textvariable=self.sq,font=('Consolas',24,'bold')).pack(side='left',padx=8); self.sqe=ttk.Entry(f,width=6,font=('Consolas',18)); self.sqe.pack(side='left',padx=8); self.sqe.bind('<Return>',lambda e:self.setsq()); self.button(f,'Squawk setzen',self.setsq).pack(side='left'); self.button(f,'IDENT',lambda:self.send('XPNDR_IDENT_ON')).pack(side='left',padx=8)
+        self.sq = tk.StringVar(value='----')
+        self.squawk_input = tk.StringVar()
+        self.build_squawk_panel(panel, show_ident=True)
         self.mode=tk.StringVar(value='Modus: —'); ttk.Label(panel,textvariable=self.mode).pack(anchor='w'); self.topmost=tk.BooleanVar(); ttk.Checkbutton(panel,text='Immer im Vordergrund',variable=self.topmost,command=lambda:root.attributes('-topmost',self.topmost.get())).pack(anchor='w',pady=5)
         self.quick_panel = ttk.Frame(self.view_area, padding=(0, 6))
         self.build_quick_panel()
@@ -249,6 +261,18 @@ class App:
         feedback.bind('<Configure>', lambda event: feedback.configure(wraplength=event.width))
         root.protocol('WM_DELETE_WINDOW', self.quit)
         self.tick()
+
+    def build_squawk_panel(self, parent, show_ident=False):
+        frame = ttk.LabelFrame(parent, text='Transponder', padding=10)
+        frame.pack(fill='x', pady=(10, 0))
+        ttk.Label(frame, textvariable=self.sq, font=('Consolas', 24, 'bold')).pack(side='left', padx=8)
+        entry = ttk.Entry(frame, textvariable=self.squawk_input, width=6, font=('Consolas', 18))
+        entry.pack(side='left', padx=8)
+        entry.bind('<Return>', self.setsq)
+        entry.bind('<KP_Enter>', self.setsq)
+        self.button(frame, 'Squawk setzen', self.setsq).pack(side='left')
+        if show_ident:
+            self.button(frame, 'IDENT', lambda: self.send('XPNDR_IDENT_ON')).pack(side='left', padx=8)
 
     def build_quick_panel(self):
         radio = ttk.LabelFrame(self.quick_panel, text='COM 1', padding=10)
@@ -271,6 +295,8 @@ class App:
         self.quick_entry.bind('<Return>', self.enter_active)
         self.quick_entry.bind('<KP_Enter>', self.enter_active)
 
+        self.build_squawk_panel(self.quick_panel)
+
         atis = ttk.LabelFrame(self.quick_panel, text='ATIS', padding=10)
         atis.pack(fill='x', pady=(10, 0))
         self.preset_buttons = []
@@ -282,8 +308,6 @@ class App:
             self.preset_buttons.append(button)
         atis.columnconfigure(0, weight=1)
         self.refresh_presets()
-        ttk.Button(self.quick_panel, text='Flugfrequenzen · SimBrief',
-                   command=self.show_flight_frequencies).pack(anchor='w', pady=(8, 0))
         ttk.Checkbutton(self.quick_panel, text='Immer im Vordergrund', variable=self.topmost,
                         command=lambda: self.root.attributes('-topmost', self.topmost.get())
                         ).pack(anchor='w', pady=(8, 0))
@@ -292,8 +316,8 @@ class App:
         if self.quick_view.get():
             self.tabs.pack_forget()
             self.quick_panel.pack(fill='both', expand=True)
-            self.root.minsize(450, 470)
-            self.root.geometry('510x500')
+            self.root.minsize(450, 510)
+            self.root.geometry('510x550')
             self.quick_entry.focus_set()
         else:
             self.quick_panel.pack_forget()
@@ -344,7 +368,6 @@ class App:
                                              command=self.load_flight_frequencies)
         self.flight_load_button.pack(side='left')
         ttk.Button(controls, text='Konto ändern', command=self.set_simbrief_account).pack(side='right')
-        self.flight_status = tk.StringVar(value='Mit MSFS verbinden und den letzten SimBrief-Flugplan laden.')
         ttk.Label(window, textvariable=self.flight_status, wraplength=440, padding=8).pack(fill='x')
         canvas = tk.Canvas(window, highlightthickness=0)
         scrollbar = ttk.Scrollbar(window, orient='vertical', command=canvas.yview)
@@ -364,7 +387,7 @@ class App:
         window.protocol('WM_DELETE_WINDOW', close)
         if self.flight_loading:
             self.flight_load_button.configure(state='disabled')
-            self.flight_status.set('Flugfrequenzen werden geladen …')
+        self.render_flight_frequencies()
 
     def set_simbrief_account(self):
         account = simpledialog.askstring('SimBrief-Konto', 'SimBrief-Benutzername oder Pilot-ID',
@@ -381,17 +404,14 @@ class App:
     def load_flight_frequencies(self):
         if self.flight_loading:
             return
-        if not self.sim.handle.value:
-            self.flight_status.set('Zuerst im RadioPilot-Hauptfenster mit MSFS verbinden.')
-            return
         if not self.simbrief_account and not self.set_simbrief_account():
             return
-        for row in self.flight_rows.winfo_children():
-            row.destroy()
-        self.flight_buttons.clear()
+        self.flight_airports = []
+        self.reset_flight_lookup()
         self.flight_loading = True
         self.flight_load_button.configure(state='disabled')
-        self.flight_status.set('Flugfrequenzen werden geladen …')
+        self.flight_status.set('Flugplan wird aus SimBrief geladen …')
+        self.render_flight_frequencies()
         account = self.simbrief_account
 
         def fetch():
@@ -403,43 +423,67 @@ class App:
         Thread(target=fetch, daemon=True).start()
 
     def check_flight_frequencies(self, now):
-        if not self.flight_loading:
-            return
-        if not self.flight_requests:
+        if self.flight_loading:
             try:
                 airports, error = self.flight_inbox.get_nowait()
             except Empty:
                 return
+            self.flight_loading = False
+            if self.flight_window is not None:
+                self.flight_load_button.configure(state='normal')
             if error is not None:
-                self.finish_flight_frequencies(f'SimBrief: {error}')
-                return
-            try:
-                for _, icao in airports:
-                    if icao not in self.flight_requests:
-                        self.flight_requests[icao] = self.sim.request_airport_frequencies(icao)
-            except (AttributeError, RuntimeError) as error:
-                self.finish_flight_frequencies(f'MSFS-Flughafendaten: {error}')
+                self.flight_status.set(f'SimBrief: {error}')
                 return
             self.flight_airports = airports
-            self.flight_deadline = now + 8
+            self.flight_status.set('SimBrief-Flugplan geladen. Für COM-Frequenzen mit MSFS verbinden.')
+            self.render_flight_frequencies()
+
+        if not self.flight_airports:
+            return
         if not self.sim.handle.value:
-            self.finish_flight_frequencies('Verbindung zu MSFS getrennt.')
-        elif (all(request in self.sim.airport_results for request in self.flight_requests.values())
-              or now >= self.flight_deadline):
-            if self.flight_window is not None:
-                self.render_flight_frequencies()
-            self.finish_flight_frequencies('Flugplan von SimBrief · COM-Frequenzen aus MSFS')
+            self.reset_flight_lookup()
+            return
+        if self.flight_frequencies is not None:
+            return
+        if not self.flight_requests:
+            try:
+                for icao in dict.fromkeys(icao for _, icao in self.flight_airports):
+                    self.flight_requests[icao] = self.sim.request_airport_frequencies(icao)
+            except (AttributeError, RuntimeError) as error:
+                self.clear_flight_requests()
+                self.flight_frequencies = {}
+                self.flight_status.set(f'SimBrief-Flugplan geladen. MSFS-Flughafendaten: {error}')
+                return
+            self.flight_deadline = now + 8
+            self.flight_status.set('SimBrief-Flugplan geladen. COM-Frequenzen werden aus MSFS geladen …')
+
+        if (all(request in self.sim.airport_results for request in self.flight_requests.values())
+                or now >= self.flight_deadline):
+            self.flight_frequencies = {
+                icao: (set(self.sim.airport_results.get(request, self.sim.airport_requests.get(request, ()))),
+                       request in self.sim.airport_results)
+                for icao, request in self.flight_requests.items()
+            }
+            self.clear_flight_requests()
+            self.flight_status.set('Flugplan von SimBrief · COM-Frequenzen aus MSFS')
+            self.render_flight_frequencies()
 
     def render_flight_frequencies(self):
+        if self.flight_window is None:
+            return
+        for row in self.flight_rows.winfo_children():
+            row.destroy()
+        self.flight_buttons.clear()
         for role, icao in self.flight_airports:
             ttk.Label(self.flight_rows, text=f'{role} · {icao}', font=('Segoe UI', 11, 'bold')
                       ).pack(anchor='w', pady=(7, 2))
-            request = self.flight_requests[icao]
-            rows = set(self.sim.airport_results.get(request, self.sim.airport_requests.get(request, ())))
+            if self.flight_frequencies is None or icao not in self.flight_frequencies:
+                continue
+            rows, complete = self.flight_frequencies[icao]
             order = DEPARTURE_ORDER if role == 'Abflug' else ARRIVAL_ORDER
             priorities = {service: index for index, service in enumerate(order)}
             if not rows:
-                text = 'Keine COM-Frequenzen verfügbar' if request in self.sim.airport_results else 'Keine Antwort von MSFS'
+                text = 'Keine COM-Frequenzen verfügbar' if complete else 'Keine Antwort von MSFS'
                 ttk.Label(self.flight_rows, text=text).pack(anchor='w')
             for service, hz in sorted(rows, key=lambda row: (priorities.get(row[0], len(order) + row[0]), row[1])):
                 name = (COM_SERVICES[service] if 0 < service < len(COM_SERVICES)
@@ -449,15 +493,21 @@ class App:
                 button.pack(fill='x', pady=1)
                 self.flight_buttons.append(button)
 
-    def finish_flight_frequencies(self, message):
+        self.refresh_presets()
+
+    def clear_flight_requests(self):
         for request in self.flight_requests.values():
             self.sim.airport_results.pop(request, None)
             self.sim.airport_requests.pop(request, None)
         self.flight_requests.clear()
-        self.flight_loading = False
-        if self.flight_window is not None:
-            self.flight_status.set(message)
-            self.flight_load_button.configure(state='normal')
+
+    def reset_flight_lookup(self):
+        if self.flight_requests or self.flight_frequencies is not None:
+            self.clear_flight_requests()
+            self.flight_frequencies = None
+            if self.flight_airports:
+                self.flight_status.set('SimBrief-Flugplan geladen. Für COM-Frequenzen mit MSFS verbinden.')
+                self.render_flight_frequencies()
 
     def edit_atis(self, index):
         dialog = tk.Toplevel(self.root)
@@ -601,12 +651,14 @@ class App:
     def connect(self):
         self.pending.clear()
         self.quick_pending = None
+        self.reset_flight_lookup()
         try: self.sim.connect(); self.note.set('Verbindung geöffnet, warte auf Live-Daten.'); self.logging('Verbindung geöffnet.')
         except Exception as e: self.note.set(str(e)); self.logging(str(e))
     def disconnect(self):
         self.sim.close()
         self.pending.clear()
         self.quick_pending = None
+        self.reset_flight_lookup()
         self.note.set('Getrennt.')
     def send(self,event,value=0):
         try: self.sim.send(event,value); self.logging(f'Gesendet: {event} {value}'); self.note.set('Befehl gesendet. Live-Anzeige zur Kontrolle beachten.'); return True
@@ -619,10 +671,15 @@ class App:
         prefix='COM' if i==1 else f'COM{i}'
         if self.send(prefix+('_RADIO_SET_HZ' if active else '_STBY_RADIO_SET_HZ'),hz):
             self.pending[(i-1)*2+(1 if active else 2)]=(hz,time.monotonic()+4)
-    def setsq(self):
-        try: code=squawk(self.sqe.get())
-        except ValueError as e: self.note.set(str(e)); return
-        if self.send('XPNDR_SET',code): self.pending[7]=(code,time.monotonic()+4)
+    def setsq(self, event=None):
+        try:
+            code = squawk(self.squawk_input.get())
+        except ValueError as error:
+            self.note.set(str(error))
+        else:
+            if self.send('XPNDR_SET', code):
+                self.pending[7] = (code, time.monotonic() + 4)
+        return 'break'
     def tick(self):
         try:
             self.sim.poll(); now=time.monotonic(); live=bool(self.sim.last) and now-max(self.sim.last.values())<4
@@ -639,7 +696,6 @@ class App:
                     self.logging('Live bestätigt: '+self.sim.variables[i-1][0]); self.note.set('Wert vom Simulator bestätigt.'); del self.pending[i]
                 elif now>deadline:
                     self.logging('Keine Bestätigung: '+self.sim.variables[i-1][0]); self.note.set('Keine Live-Bestätigung. Cockpit und Diagnose prüfen.'); del self.pending[i]
-            self.check_flight_frequencies(now)
             self.check_quick_tune(now)
             if self.quick_pending is not None:
                 for button in self.com1_buttons:
@@ -647,7 +703,10 @@ class App:
             self.refresh_presets()
             while self.sim.errors: self.logging(self.sim.errors.pop(0))
         except Exception as e: self.logging(str(e)); self.sim.close()
-        self.root.after(200,self.tick)
+        try:
+            self.check_flight_frequencies(time.monotonic())
+        finally:
+            self.root.after(200,self.tick)
     def quit(self): self.sim.close(); self.root.destroy()
 
 if __name__=='__main__':
