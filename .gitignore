@@ -1,0 +1,8 @@
+.venv/
+dist/
+build/
+__pycache__/
+*.pyc
+*.dll
+*.log
+settings.json

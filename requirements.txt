@@ -1,0 +1,4 @@
+aiohttp>=3.12.15,<4
+SimConnect>=0.4.20,<1; sys_platform == "win32"
+pystray==0.19.5; sys_platform == "win32"
+Pillow>=11,<14; sys_platform == "win32"

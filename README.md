@@ -1,24 +1,29 @@
-# RadioPilot 0.1
-Windows-Prototyp für MSFS 2020 und FBW A32NX. Nur Simulation.
+# RadioPilot 1.0
 
-## Start
-1. Python 3 (64 Bit) installieren, falls noch nicht vorhanden.
-2. ZIP vollständig entpacken, setup.bat ausführen.
-3. MSFS starten und einen Flug laden. start.bat öffnen, Verbinden wählen.
-4. Live-Diagnose prüfen. COM-Kanal als 132550 oder 132.550 eingeben. Enter setzt Standby. ACTIVE setzt direkt aktiv; Pfeil tauscht. Squawk vierstellig (0–7), Enter setzt. IDENT nur auf Anforderung.
-5. BeyondATC Auto Tune kann aktive Frequenzen überschreiben. Bei manueller Steuerung ggf. deaktivieren.
+Touch-Funkpanel für MSFS 2020 und FlyByWire A32NX. Nur für die Simulation. Der Windows-Tray-Server läuft im Benutzerkonto. PanelPilot, Tablet und weitere Browser teilen sich denselben Funkzustand per WebSocket.
 
-## Build
-build.bat erstellt eine Windows-Anwendung im Ordner dist/RadioPilot. Den gesamten Ordner behalten. Kein SDK nötig, wenn die Python-SimConnect-Distribution die DLL enthält. Alternativ eine passende x64-SimConnect.dll aus dem MSFS-SDK neben das Skript legen oder SIMCONNECT_DLL als Umgebungsvariable setzen.
+## Schnellstart
 
-## Grenzen
-- Nicht live auf Windows/MSFS getestet. Die native Schnittstelle ist anhand der SDK-Dokumentation implementiert. Insbesondere COM3, Squawk-Rücklesung (BCO16) und FBW-interne Anzeige können abweichen. Live-Diagnose zeigt Rohwerte, Alter und SimConnect-Exceptions. Kein simuliertes Erfolgssignal.
-- COM3 kann DATA anzeigen; bei Datenkommunikation nicht umstellen. RadioPilot ändert keine Audio-/Sendekanalwahl und sendet keinen Sprechfunk.
-- Transpondermodus wird nur als SimConnect-Enum angezeigt. Das FBW-spezifische STBY/AUTO/ON sowie TCAS bleiben im Cockpit; keine ungeprüften Schreibzugriffe auf Custom-LVARs.
-- Kein NAV, QNH, Tablet-Server oder Favoriten in dieser Version.
-- Kanalprüfung berücksichtigt 8.33/25-kHz-Kanalbezeichnungen; tatsächlicher Empfang hängt vom Sim-Radio-Modus ab.
+1. ZIP ganz entpacken. Beim Windows-Build direkt RadioPilot.exe starten. Beim Quellprojekt zuerst Python 3.12 x64 mit Tcl/Tk installieren, setup.bat und danach start.bat ausführen. Für die Installation ist Internet nötig. Die BAT-Dateien starten PowerShell mit einer Einstellung nur für diesen Prozess.
+2. Unten rechts im Windows-Tray das Antennensymbol doppelklicken. Alternativ http://127.0.0.1:18766/ öffnen. Es gibt kein dauerhaftes Hauptfenster. Rechtsklick öffnet das Menü. Grün bedeutet aktuelle Flugdaten, Gelb wartet auf MSFS, Blau ist Demo, Rot meldet einen Fehler.
+3. Zum Ausprobieren ohne MSFS zuerst die laufende Instanz über das Tray beenden und demo.bat verwenden. Alternativ im Tray unter Einstellungen den Demo-Modus aktivieren. Vor dem echten Simulatorbetrieb wieder abschalten. Die Demo sendet keine Befehle an MSFS und nutzt erfundene Daten.
+4. In PanelPilot eine Seite namens RadioPilot mit dieser URL anlegen. Die obere Navigation und die Uhren stammen von PanelPilot. Die App hat kein eigenes Browserfenster nötig.
+5. Für iPad oder Zweit-PC im Tray LAN / VPN einschalten, speichern und die dort angezeigte IPv4-Adresse des Simulator-PC verwenden. Bei einem Konflikt schlägt der Dialog einen freien Port vor. Diesen übernehmen und die URL entsprechend ändern.
 
-## Referenzen
-- https://docs.flightsimulator.com/html/Programming_Tools/Event_IDs/Aircraft_Radio_Navigation_Events.htm
-- https://docs.flightsimulator.com/html/Programming_Tools/SimVars/Aircraft_SimVars/Aircraft_RadioNavigation_Variables.htm
-- https://docs.flybywiresim.com/aircraft/a32nx/a32nx-api/a32nx-flightdeck-api/
+## Betrieb und Daten
+
+- Standardmäßig nur Loopback. Die optionale Netzwerkfreigabe bindet an alle IPv4-Schnittstellen. HTTP und WebSocket haben keine Anmeldung oder Transportverschlüsselung. Jeder erreichbare Teilnehmer kann den Funk bedienen und Flugdaten sehen. Nur in vertrauenswürdigen Netzen oder über VPN verwenden. Windows-Firewall auf gewünschte private Subnetze beschränken, keine Portweiterleitung ins Internet. Für VPN die IPv4-Adresse des VPN-Adapters nutzen.
+- Über den Browser zum Home-Bildschirm hinzufügen. Manifest und Icons sind enthalten. Service Worker nur in einem sicheren Browserkontext wie localhost oder HTTPS. Auf einem iPad über unverschlüsseltes LAN-HTTP hängt die Darstellung als eigenständige App vom Browser ab. Serververbindung immer erforderlich.
+- Optional im Tray SimBrief-Pilot-ID oder Benutzername hinterlegen. RadioPilot fragt den letzten generierten Flugplan beim Start und über den Aktualisieren-Knopf ab. Kein SimBrief-Passwort nötig. OurAirports liefert im Live-Modus auch ohne Flugplan Frequenzen und Positionen. CSV-Cache unter %APPDATA%\RadioPilot, Erneuerung beim Start nach sieben Tagen. Daten können abweichen, insbesondere bei Online-ATC. Flugplan und Umgebung funktionieren unabhängig voneinander.
+- Die Flugphase ist eine Schätzung aus Bodenkontakt, Geschwindigkeit, Höhe und Steigrate. Im Sinkflug und Anflug wird die Ankunft vorgeschlagen. Tab-Auswahl fixiert die Liste. Über Einstellungen wieder auf Automatik umschalten. Keine automatische Funkumschaltung.
+- Stationsnamen antippen zum Speichern oder Entfernen. Die COM1/COM2-Taste setzt die Frequenz direkt aktiv und legt die vorherige auf STBY. UNICOM verwendet 122.800. Eingabe direkt über ACTIVE oder STBY verändert nur dieses Feld. Die Pfeiltaste vertauscht beide. Für den Verlauf das Uhrsymbol wählen. RX wählt den Empfang, TX den Sendekanal. Es wird kein Audio gestreamt. Den Code vierstellig mit 0–7 eingeben. IDENT ist ein eigener Befehl.
+- Live-Anzeigen basieren auf Rücklesewerten. Nach vier Sekunden ohne Bestätigung erscheint eine Warnung. Keine Befehle bei fehlenden Live-Daten. COM3 bei DATA nicht umstellen. BeyondATC Auto Tune kann Änderungen überschreiben. STBY/AUTO/ON benutzt L:A32NX_TRANSPONDER_MODE und ist für den FBW A32NX vorgesehen. Audiopanel, COM3 und Transponder am konkreten Flugzeug gegenprüfen. Andere Flugzeuge können abweichen.
+- %APPDATA%\RadioPilot\settings.json aus 0.2 bleibt unverändert. SimBrief-Konto und ATIS-Presets werden als Vorgaben gelesen. Serveroptionen in server.json, Favoriten in favorites.json, Demo-Favoriten separat. Optionaler Autostart über HKCU Run, abschaltbar im Tray. Die Single-Instance-Sperre gilt pro Windows-Sitzung.
+- Falls die Verbindung ausbleibt, Flug laden, aktuelles x64 SimConnect prüfen, ggf. SDK-SimConnect.dll über SIMCONNECT_DLL setzen und neu starten. Datenordner und Log im Tray-Menü. Keine Live-Validierung am MSFS im Rahmen der automatischen Tests.
+
+## Entwickeln und bauen
+
+- setup.ps1 legt .venv an. build.bat oder build.ps1 erzeugt dist\RadioPilot.exe inklusive Web-Assets und SimConnect.dll. Für die lokale Erstellung ist Windows x64 nötig. Kein Windows-Dienst und keine Administratorrechte erforderlich.
+- Ohne Tray auf einem Testsystem ab Python 3.11 mit aiohttp starten über `python radio_pilot.py --headless --demo --port 18766 --data-dir ./local-test`. Optional --lan. Tests mit `python -m unittest discover -s tests -v`. Für tests/smoke.py muss eine frische Demo auf dem Standardport laufen.
+- Manueller Abnahmetest unter Windows. Zunächst Demo in zwei Browsern öffnen. Auf COM1 UNICOM, dann Tausch prüfen. Squawk 0421 und einen Favoriten testen. Demo abschalten, FBW am Gate laden und mit den Cockpitwerten abgleichen. COM2 STBY ändern, Rückmeldung und Swap prüfen. Danach RX/TX und ATC-Modus abgleichen. MSFS schließen und neu starten, auf erneute Verbindung achten. Bei Abweichungen die Cockpitanzeige und den Hinweis unter Einstellungen prüfen.
+- Quellen und Schnittstellen: [MSFS Events](https://docs.flightsimulator.com/html/Programming_Tools/Event_IDs/Aircraft_Radio_Navigation_Events.htm), [MSFS SimVars](https://docs.flightsimulator.com/html/Programming_Tools/SimVars/Aircraft_SimVars/Aircraft_RadioNavigation_Variables.htm), [FBW](https://docs.flybywiresim.com/aircraft/a32nx/a32nx-api/a32nx-flightdeck-api/), [OurAirports](https://ourairports.com/data/), [SimBrief](https://www.simbrief.com/).

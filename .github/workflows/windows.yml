@@ -1,0 +1,50 @@
+name: RadioPilot Windows x64
+on:
+  push:
+    branches: [feature/radiopilot-web, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Test and package
+        shell: pwsh
+        run: ./build.ps1
+      - run: .\.venv\Scripts\python.exe -m pip install playwright
+      - name: Smoke test packaged server
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath '.\dist\RadioPilot.exe' -ArgumentList '--demo','--headless' -PassThru
+          try {
+            for ($i=0; $i -lt 45; $i++) {
+              if ($proc.HasExited) { throw "Server exited" }
+              try { $page = Invoke-WebRequest 'http://127.0.0.1:18766/' -TimeoutSec 2; break }
+              catch { Start-Sleep 1 }
+            }
+            if ($page.Content -notmatch 'RadioPilot') { throw 'Web UI missing' }
+            .\.venv\Scripts\python.exe tests/browser.py
+            if ($LASTEXITCODE -ne 0) { throw "Browser test failed" }
+            .\.venv\Scripts\python.exe tests/smoke.py
+            if ($LASTEXITCODE -ne 0) { throw 'WebSocket test failed' }
+          } finally { if (!$proc.HasExited) { taskkill.exe /PID $proc.Id /T /F } }
+      - run: Copy-Item dist/RadioPilot.exe RadioPilot.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RadioPilot-1.0-Windows-x64
+          path: |
+            RadioPilot.exe
+            README.md
+            demo.bat
+            start.bat
+            panel-*.png
+          if-no-files-found: error

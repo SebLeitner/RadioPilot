@@ -1,51 +1,14 @@
-# -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
+import importlib.util
+import os
 
-datas = []
-binaries = []
-hiddenimports = []
-tmp_ret = collect_all('SimConnect')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
-
-a = Analysis(
-    ['radio_pilot.py'],
-    pathex=[],
-    binaries=binaries,
-    datas=datas,
-    hiddenimports=hiddenimports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-    optimize=0,
-)
+dll = Path(os.environ.get("SIMCONNECT_DLL") or "SimConnect.dll")
+if not dll.is_file():
+    package = Path(importlib.util.find_spec("SimConnect").origin).parent
+    dll = next(package.rglob("SimConnect.dll"))
+a = Analysis(["radio_pilot.py"], pathex=[],
+    binaries=[(str(dll.resolve()), ".")], datas=[("web", "web")],
+    hiddenimports=["pystray._win32","aiohttp.web"], hookspath=[], excludes=[])
 pyz = PYZ(a.pure)
-
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name='RadioPilot',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    name='RadioPilot',
-)
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="RadioPilot", console=False,
+          debug=False, upx=False, icon="web/icon512.png")

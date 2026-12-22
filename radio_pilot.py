@@ -1,656 +1,271 @@
-import csv
-import ctypes as C
-from http.client import HTTPException
-import importlib.util
-from io import TextIOWrapper
-import json
+"""RadioPilot 1.0 entry point. Windows tray with a separate web event loop."""
+import argparse
+import asyncio
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
-import struct
-from queue import Empty, Queue
-import re
-from threading import Thread
-from urllib.parse import urlencode
-from urllib.request import urlopen
-import time
-import tkinter as tk
-from tkinter import ttk, simpledialog
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import webbrowser
+
+from aiohttp import web
+from server import Hub, settings, atomic
+
+HOME = Path(os.getenv("APPDATA") or Path.home()) / "RadioPilot"
 
 
-def frequency(s):
-    s = s.strip().replace(',', '.')
-    if len(s) == 6 and s.isdigit():
-        s = s[:3] + '.' + s[3:]
-    from decimal import Decimal
+def bind_socket(cfg,port):
+    s = socket.socket()
     try:
-        hz = Decimal(s) * 1000000
-        if not hz.is_finite() or hz != int(hz): raise ValueError()
-        hz = int(hz)
-        if not 118000000 <= hz <= 136990000 or hz % 5000 or hz % 25000 == 20000:
-            raise ValueError()
-        return hz
+        if os.name=="nt":
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        s.bind(("0.0.0.0" if cfg["lan"] else "127.0.0.1",port))
+        s.listen(64)
+        s.setblocking(False)
+        return s
     except Exception:
-        raise ValueError('VHF-Kanal 118.000–136.990 eingeben, z. B. 132550.') from None
+        s.close()
+        raise
 
 
-def squawk(s):
-    if len(s) != 4 or any(c not in '01234567' for c in s):
-        raise ValueError('Squawk: genau vier Ziffern von 0 bis 7.')
-    return int(s, 16)
+def free_port(cfg):
+    for p in list(range(cfg["port"]+1,min(cfg["port"]+25,65536)))+[0]:
+        try:
+            with bind_socket(cfg,p) as s:
+                return s.getsockname()[1]
+        except OSError:
+            pass
 
 
-SETTINGS_FILE = Path(os.environ.get('APPDATA') or Path.home()) / 'RadioPilot' / 'settings.json'
+class Runtime:
+    def __init__(self, mail):
+        self.mail = mail
+        self.thread = None
+
+    def stop(self):
+        if self.thread and self.thread.is_alive():
+            self.done.set()
+            self.thread.join(4)
+            if self.thread.is_alive():
+                raise RuntimeError("Server wird noch beendet. Bitte erneut versuchen.")
+
+    def start(self,cfg):
+        self.stop()
+        self.done = threading.Event()
+        sock = bind_socket(cfg,cfg["port"])
+        def status(label,ok):
+            self.mail.put(("state",label,"#28bd7e" if ok and not cfg["demo"] else "#12c6eb" if ok else "#e9ab3e"))
+        async def run():
+            runner = web.AppRunner(Hub(HOME,cfg,status).app(),access_log=None,shutdown_timeout=1)
+            await runner.setup()
+            try:
+                await web.SockSite(runner,sock).start()
+                while not self.done.is_set():
+                    await asyncio.sleep(.2)
+            finally:
+                await runner.cleanup()
+        def worker():
+            try:
+                asyncio.run(run())
+            except Exception as exc:
+                logging.exception("Server")
+                self.mail.put(("error",str(exc)))
+            finally:
+                sock.close()
+        self.thread=threading.Thread(target=worker,daemon=True)
+        self.thread.start()
 
 
-OURAIRPORTS_FREQUENCIES_URL = (
-    'https://raw.githubusercontent.com/davidmegginson/ourairports-data/main/airport-frequencies.csv'
-)
+def startup(enabled):
+    import winreg
+    args = [sys.executable] if getattr(sys,"frozen",False) else [
+        str(Path(sys.executable).with_name("pythonw.exe")),str(Path(__file__).resolve())]
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER,r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+        if enabled:
+            winreg.SetValueEx(key,"RadioPilot",0,winreg.REG_SZ,subprocess.list2cmdline(args))
+        else:
+            try:
+                winreg.DeleteValue(key,"RadioPilot")
+            except FileNotFoundError:
+                pass
 
 
-def fetch_simbrief(account):
-    key = 'userid' if account.isascii() and account.isdecimal() else 'username'
-    url = 'https://www.simbrief.com/api/xml.fetcher.php?' + urlencode({key: account, 'json': 1})
-    with urlopen(url, timeout=12) as response:
-        plan = json.load(response)
-    airports = []
-    for field, role in (('origin', 'Abflug'), ('destination', 'Ziel'), ('alternate', 'Ausweichflughafen')):
-        airport = plan.get(field)
-        icao = str(airport.get('icao_code', '')).strip().upper() if isinstance(airport, dict) else ''
-        if re.fullmatch(r'[A-Z0-9]{3,5}', icao):
-            airports.append((role, icao))
-    if len(airports) < 2 or airports[0][0] != 'Abflug' or airports[1][0] != 'Ziel':
-        raise ValueError('Kein gültiger Flugplan gefunden. SimBrief-Konto und OFP prüfen.')
-    return airports
+def tray(cfg):
+    import pystray
+    import tkinter as tk
+    from tkinter import ttk
+    from PIL import Image,ImageDraw
+
+    def icon(color):
+        im=Image.new("RGBA",(64,64),"#10212e")
+        draw=ImageDraw.Draw(im)
+        for r in (16,26):
+            for start in (-45,135):
+                draw.arc((32-r,28-r,32+r,28+r),start,start+90,color,5)
+        draw.ellipse((26,22,38,34),color)
+        draw.line([(22,56),(32,30),(42,56)],color,5)
+        return im
+
+    root=tk.Tk()
+    root.withdraw()
+    root.title("RadioPilot 1.0  ·  Einstellungen")
+    root.resizable(False,False)
+    root.protocol("WM_DELETE_WINDOW",root.withdraw)
+    mail=queue.Queue()
+    runtime=Runtime(mail)
+    def action(name):
+        return lambda *_: mail.put((name,))
+    item=pystray.MenuItem
+    agent=pystray.Icon("RadioPilot",icon("#e9ab3e"),"RadioPilot",pystray.Menu(
+        item("Weboberfläche öffnen",action("open"),default=True),
+        item("Einstellungen …",action("settings")),
+        item("Server neu starten",action("restart")),
+        item("Datenordner",action("folder")),item("Beenden",action("quit"))))
+    frame=ttk.Frame(root,padding=20)
+    frame.pack(fill="both")
+    label=ttk.Label(frame,text="RadioPilot",font=("Segoe UI",14,"bold"))
+    label.pack(anchor="w")
+    urls=ttk.Label(frame,justify="left")
+    urls.pack(anchor="w",pady=8)
+    fields={}
+    for key,title in [("port","HTTP-Port"),("account","SimBrief-Pilot-ID oder Benutzername"),
+                      ("demo","Demo mit Beispieldaten (ohne MSFS)"),("lan","LAN / VPN zulassen · ohne Anmeldung"),
+                      ("autostart","Bei Windows-Anmeldung starten")]:
+        if key in ("port","account"):
+            fields[key]=tk.StringVar()
+            ttk.Label(frame,text=title).pack(anchor="w")
+            ttk.Entry(frame,width=50,textvariable=fields[key]).pack(fill="x",pady=(2,10))
+        else:
+            fields[key]=tk.BooleanVar()
+            ttk.Checkbutton(frame,text=title,variable=fields[key]).pack(anchor="w",pady=3)
+    ttk.Label(frame,text="Nur im vertrauenswürdigen Netz freigeben. Alle erreichbaren\nClients können das Funkgerät bedienen.",foreground="#845100").pack(anchor="w",pady=6)
+    note=ttk.Label(frame,foreground="#b33232",wraplength=390)
+    note.pack(anchor="w",pady=5)
+    buttons=ttk.Frame(frame)
+    buttons.pack(fill="x")
+    def show():
+        for k,var in fields.items():
+            var.set(cfg[k])
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+    def url():
+        return f"http://127.0.0.1:{cfg['port']}/"
+    def change(labeltext,color):
+        label.configure(text="●  RadioPilot  ·  "+labeltext,foreground=color)
+        agent.icon=icon(color)
+        agent.title="RadioPilot · "+labeltext
+    def launch(new,save=False):
+        note.configure(text="")
+        try:
+            runtime.start(new)
+            cfg.update(new)
+            hosts=[url()]
+            if cfg["lan"]:
+                hosts += [f"http://{ip}:{cfg['port']}/" for ip in socket.gethostbyname_ex(socket.gethostname())[2] if not ip.startswith("127.")]
+            urls.configure(text="\n".join(hosts))
+            if save:
+                startup(cfg["autostart"])
+                atomic(HOME/"server.json",cfg)
+                root.withdraw()
+        except (OSError,RuntimeError) as exc:
+            show()
+            if isinstance(exc,OSError) and exc.errno in (98,10048,10013,13):
+                suggestion=free_port(new)
+                if suggestion:
+                    fields["port"].set(suggestion)
+                note.configure(text=f"Port {new['port']} nicht verfügbar. Freien Port prüfen und speichern.")
+                urls.configure(text="Webserver gestoppt")
+                change("Portkonflikt","#df4141")
+            else:
+                change("Fehler","#df4141")
+                note.configure(text=str(exc))
+    def save():
+        new={k:var.get() for k,var in fields.items()}
+        if not new["port"].isascii() or not new["port"].isdigit() or len(new["port"])>5 or not 1<=int(new["port"])<=65535:
+            note.configure(text="Port von 1 bis 65535 eingeben.")
+            return
+        new["port"]=int(new["port"])
+        new["account"]=new["account"].strip()
+        launch(new,True)
+    ttk.Button(buttons,text="Speichern & starten",command=save).pack(side="left")
+    ttk.Button(buttons,text="Web öffnen",command=lambda:webbrowser.open(url())).pack(side="left",padx=5)
+    ttk.Button(buttons,text="Schließen",command=root.withdraw).pack(side="right")
+    def process():
+        while not mail.empty():
+            name,*args=mail.get()
+            if name=="state":
+                change(*args)
+            elif name=="error":
+                change("Fehler","#df4141")
+                show()
+                note.configure(text=args[0])
+            elif name=="open":
+                if runtime.thread and runtime.thread.is_alive():
+                    webbrowser.open(url())
+                else:
+                    show()
+            elif name=="folder":
+                os.startfile(str(HOME))
+            elif name=="restart":
+                launch(cfg.copy())
+            elif name=="settings":
+                show()
+            elif name=="quit":
+                agent.stop()
+                root.destroy()
+                return
+        root.after(180,process)
+    threading.Thread(target=agent.run,daemon=True).start()
+    launch(cfg.copy())
+    root.after(180,process)
+    root.mainloop()
+    runtime.stop()
 
 
-def fetch_airport_frequencies(airports):
-    frequencies = {icao: set() for icao in airports}
-    columns = {'airport_ident', 'type', 'description', 'frequency_mhz'}
-    with urlopen(OURAIRPORTS_FREQUENCIES_URL, timeout=12) as response:
-        with TextIOWrapper(response, encoding='utf-8-sig', newline='') as rows:
-            reader = csv.DictReader(rows)
-            if not columns.issubset(reader.fieldnames or ()):
-                raise ValueError('Unerwartetes Format der Frequenzdatei.')
-            for row in reader:
-                icao = (row['airport_ident'] or '').strip().upper()
-                if icao not in frequencies:
-                    continue
-                try:
-                    hz = frequency(row['frequency_mhz'] or '')
-                except ValueError:
-                    continue
-                service = (row['type'] or '').strip()
-                description = (row['description'] or '').strip()
-                frequencies[icao].add((service, description, hz))
-    return frequencies
-
-
-def load_settings():
+def main():
+    global HOME
+    p=argparse.ArgumentParser()
+    p.add_argument("--demo",action="store_true")
+    p.add_argument("--headless",action="store_true")
+    p.add_argument("--lan",action="store_true")
+    p.add_argument("--port",type=int)
+    p.add_argument("--data-dir",type=Path)
+    args=p.parse_args()
+    HOME=args.data_dir or HOME
+    HOME.mkdir(exist_ok=True,parents=True)
+    logging.basicConfig(handlers=[RotatingFileHandler(HOME/"server.log",maxBytes=400000,backupCount=2)],level=logging.WARNING)
+    cfg=settings(HOME)
+    if args.port is not None:
+        cfg["port"]=args.port
+    if not 1<=cfg["port"]<=65535:
+        p.error("Port von 1 bis 65535")
+    cfg["demo"] |= args.demo
+    cfg["lan"] |= args.lan
+    if os.name=="nt":
+        import ctypes as c
+        kernel=c.WinDLL("kernel32",use_last_error=True)
+        kernel.CreateMutexW.restype=c.c_void_p
+        mutex=kernel.CreateMutexW(None,False,r"Local\RadioPilot.Web.1")
+        if not mutex or c.get_last_error()==183:
+            if not args.headless:
+                c.windll.user32.MessageBoxW(None,"RadioPilot läuft bereits. Bitte Tray-Symbol verwenden.","RadioPilot",64)
+            return
+        if not args.headless:
+            tray(cfg)
+            return
     try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    presets = []
-    saved = data.get('atis', [])
-    if not isinstance(saved, list):
-        saved = []
-    for index in range(3):
-        try:
-            label, channel = saved[index]
-            label = label.strip()
-            presets.append((label, frequency(channel)) if label else ('', None))
-        except (IndexError, ValueError, TypeError, AttributeError):
-            presets.append(('', None))
-    account = data.get('simbrief_account', '')
-    return data.get('view') == 'quick', presets, account if isinstance(account, str) else ''
+        sock=bind_socket(cfg,cfg["port"])
+    except OSError:
+        p.error(f"Port belegt oder gesperrt. Vorschlag: --port {free_port(cfg)}")
+    web.run_app(Hub(HOME,cfg).app(),sock=sock,print=None if sys.stdout is None else print,access_log=None)
 
 
-class Sim:
-    def __init__(self):
-        self.handle = C.c_void_p()
-        self.dll = None
-        self.events = {}
-        self.values = {}
-        self.last = {}
-        self.errors = []
-        self.variables = [(f'COM {kind} FREQUENCY:{i}', 'Hz') for i in range(1,4) for kind in ('ACTIVE','STANDBY')] + [('TRANSPONDER CODE:1','BCO16'),('TRANSPONDER STATE:1','Enum'),('TRANSPONDER IDENT:1','Bool')]
-    def call(self, name, *args):
-        f = getattr(self.dll, 'SimConnect_' + name)
-        f.restype = C.c_long
-        r = f(*args)
-        if r < 0: raise RuntimeError(f'{name}: HRESULT 0x{r & 0xffffffff:08X}')
-    def connect(self):
-        self.close()
-        spec = importlib.util.find_spec('SimConnect')
-        paths = [os.environ.get('SIMCONNECT_DLL'), str(Path(__file__).parent / 'SimConnect.dll')]
-        if spec and spec.origin:
-            paths += [str(p) for p in Path(spec.origin).parent.rglob('SimConnect.dll')]
-        paths += ['SimConnect.dll']
-        for p in paths:
-            if not p: continue
-            try:
-                self.dll = C.WinDLL(p)
-                break
-            except OSError: continue
-        else: raise RuntimeError('SimConnect.dll nicht gefunden. setup.bat ausführen oder SDK-DLL bereitstellen.')
-        self.call('Open', C.byref(self.handle), C.c_char_p(b'RadioPilot'), C.c_void_p(), C.c_uint32(0), C.c_void_p(), C.c_uint32(0))
-        try:
-            for i,(name,unit) in enumerate(self.variables, 1):
-                self.call('AddToDataDefinition',self.handle,C.c_uint32(i),C.c_char_p(name.encode()),C.c_char_p(unit.encode()),C.c_uint32(4),C.c_float(0),C.c_uint32(0xffffffff))
-                self.call('RequestDataOnSimObject',self.handle,C.c_uint32(i),C.c_uint32(i),C.c_uint32(0),C.c_uint32(4),C.c_uint32(0),C.c_uint32(0),C.c_uint32(0),C.c_uint32(0))
-        except Exception:
-            self.close(); raise
-    def close(self):
-        if self.handle.value:
-            try: self.call('Close', self.handle)
-            except Exception: pass
-        self.handle = C.c_void_p(); self.events.clear(); self.values.clear(); self.last.clear()
-
-    def send(self,name,value=0):
-        if not self.handle.value: raise RuntimeError('Nicht verbunden.')
-        if name not in self.events:
-            eid = len(self.events)+100
-            self.call('MapClientEventToSimEvent',self.handle,C.c_uint32(eid),C.c_char_p(name.encode()))
-            self.events[name]=eid
-        self.call('TransmitClientEvent',self.handle,C.c_uint32(0),C.c_uint32(self.events[name]),C.c_uint32(value),C.c_uint32(1),C.c_uint32(16))
-    def poll(self):
-        if not self.handle.value: return
-        for _ in range(100):
-            ptr=C.c_void_p(); size=C.c_uint32()
-            f=self.dll.SimConnect_GetNextDispatch; f.restype=C.c_long
-            if f(self.handle,C.byref(ptr),C.byref(size))<0 or not ptr.value: break
-            data=C.string_at(ptr,size.value)
-            if len(data)<12: continue
-            typ=struct.unpack_from('<I',data,8)[0]
-            if typ==3: self.close(); return
-            if typ==1 and len(data)>=24:
-                self.errors.append('SimConnect exception: '+str(struct.unpack_from('<III',data,12)))
-            if typ==8 and len(data)>=48:
-                req=struct.unpack_from('<I',data,12)[0]
-                if 1<=req<=len(self.variables):
-                    self.values[req]=struct.unpack_from('<d',data,40)[0]; self.last[req]=time.monotonic()
-
-
-class App:
-    def __init__(self,root):
-        self.root=root; self.sim=Sim(); self.status=tk.StringVar(value='Nicht verbunden'); self.note=tk.StringVar(value='MSFS starten, Flug laden, dann „MSFS verbinden“ wählen.'); self.pending={}
-        quick, self.presets, self.simbrief_account = load_settings()
-        self.flight_window = None
-        self.flight_buttons = []
-        self.flight_inbox = Queue()
-        self.flight_loading = False
-        self.flight_airports = []
-        self.flight_frequencies = None
-        self.flight_status = tk.StringVar(value='Letzten Flugplan aus SimBrief laden.')
-        self.quick_view = tk.BooleanVar(value=quick)
-        self.quick_pending = None
-        self.com1_buttons = []
-        root.title('RadioPilot 0.1 | FBW A32NX'); root.geometry('780x620'); root.minsize(650,520)
-        main=ttk.Frame(root,padding=15); main.pack(fill='both',expand=True)
-        top = ttk.Frame(main)
-        top.pack(fill='x')
-        ttk.Label(top, text='RadioPilot', font=('Segoe UI', 22, 'bold')).pack(side='left')
-        ttk.Button(top, text='MSFS verbinden', command=self.connect).pack(side='right')
-        ttk.Button(top, text='MSFS trennen', command=self.disconnect).pack(side='right')
-        ttk.Label(main, textvariable=self.status).pack(anchor='w', pady=6)
-        toolbar = ttk.Frame(main)
-        toolbar.pack(fill='x', pady=(0, 6))
-        for label, quick in [('Standard', False), ('Schnelleingabe', True)]:
-            ttk.Radiobutton(toolbar, text=label, variable=self.quick_view, value=quick,
-                            command=self.change_view).pack(side='left', padx=(0, 10))
-        ttk.Button(toolbar, text='Flugfrequenzen · SimBrief',
-                   command=self.show_flight_frequencies).pack(side='right')
-        self.view_area = ttk.Frame(main)
-        self.view_area.pack(fill='both', expand=True)
-        self.tabs = ttk.Notebook(self.view_area)
-        panel=ttk.Frame(self.tabs,padding=12); self.tabs.add(panel,text='Funk & Transponder')
-        diag=ttk.Frame(self.tabs,padding=10); self.tabs.add(diag,text='Live-Diagnose')
-        self.raw=ttk.Treeview(diag,columns=('value','age'),show='tree headings',height=10); self.raw.heading('#0',text='SimVar'); self.raw.heading('value',text='Rohwert'); self.raw.heading('age',text='Alter'); self.raw.column('#0',width=330); self.raw.column('value',width=130); self.raw.column('age',width=80); self.raw.pack(fill='both',expand=True)
-        for i,(n,u) in enumerate(self.sim.variables,1): self.raw.insert('','end',iid=str(i),text=f'{n} [{u}]',values=('—','—'))
-        self.log=tk.Text(diag,height=7,wrap='word',state='disabled'); self.log.pack(fill='x',pady=8)
-        self.labels={}; self.entries={}; self.buttons=[]
-        for i in range(1,4):
-            first_button = len(self.buttons)
-            f=ttk.LabelFrame(panel,text=f'COM {i}'+('  ·  DATA möglich' if i==3 else ''),padding=9); f.pack(fill='x',pady=5)
-            for j,label in enumerate(('ACTIVE','STANDBY')):
-                ttk.Label(f,text=label).grid(row=0,column=j*2,sticky='w'); v=tk.StringVar(value='---.---'); self.labels[(i,j)]=v; ttk.Label(f,textvariable=v,font=('Consolas',20,'bold')).grid(row=1,column=j*2,sticky='w',padx=(0,12))
-            self.button(f,'⇄',lambda i=i:self.send(f'COM{i}_RADIO_SWAP')).grid(row=1,column=1,padx=5)
-            e=ttk.Entry(f,width=12,font=('Consolas',15)); e.grid(row=1,column=3,padx=6); self.entries[i]=e; e.bind('<Return>',lambda ev,i=i:self.tune(i,False))
-            self.button(f,'STBY setzen',lambda i=i:self.tune(i,False)).grid(row=1,column=4,padx=3); self.button(f,'ACTIVE setzen',lambda i=i:self.tune(i,True)).grid(row=1,column=5,padx=3)
-            if i == 1:
-                self.com1_buttons = self.buttons[first_button:]
-        self.sq = tk.StringVar(value='----')
-        self.squawk_input = tk.StringVar()
-        self.build_squawk_panel(panel, show_ident=True)
-        self.mode=tk.StringVar(value='Modus: —'); ttk.Label(panel,textvariable=self.mode).pack(anchor='w'); self.topmost=tk.BooleanVar(); ttk.Checkbutton(panel,text='Immer im Vordergrund',variable=self.topmost,command=lambda:root.attributes('-topmost',self.topmost.get())).pack(anchor='w',pady=5)
-        self.quick_panel = ttk.Frame(self.view_area, padding=(0, 6))
-        self.build_quick_panel()
-        self.show_view()
-        feedback = ttk.Label(main, textvariable=self.note, wraplength=420)
-        feedback.pack(fill='x', pady=5)
-        feedback.bind('<Configure>', lambda event: feedback.configure(wraplength=event.width))
-        root.protocol('WM_DELETE_WINDOW', self.quit)
-        self.tick()
-
-    def build_squawk_panel(self, parent, show_ident=False):
-        frame = ttk.LabelFrame(parent, text='Transponder', padding=10)
-        frame.pack(fill='x', pady=(10, 0))
-        ttk.Label(frame, textvariable=self.sq, font=('Consolas', 24, 'bold')).pack(side='left', padx=8)
-        entry = ttk.Entry(frame, textvariable=self.squawk_input, width=6, font=('Consolas', 18))
-        entry.pack(side='left', padx=8)
-        entry.bind('<Return>', self.setsq)
-        entry.bind('<KP_Enter>', self.setsq)
-        self.button(frame, 'Squawk setzen', self.setsq).pack(side='left')
-        if show_ident:
-            self.button(frame, 'IDENT', lambda: self.send('XPNDR_IDENT_ON')).pack(side='left', padx=8)
-
-    def build_quick_panel(self):
-        radio = ttk.LabelFrame(self.quick_panel, text='COM 1', padding=10)
-        radio.pack(fill='x')
-        for column, label in enumerate(('ACTIVE', 'STBY')):
-            radio.columnconfigure(column, weight=1)
-            ttk.Label(radio, text=label).grid(row=0, column=column, sticky='w')
-            ttk.Label(radio, textvariable=self.labels[(1, column)],
-                      font=('Consolas', 22, 'bold')).grid(row=1, column=column, sticky='w')
-        self.swap_button = ttk.Button(radio, text='↔ ACTIVE / STBY tauschen',
-                                      command=self.swap_quick)
-        self.swap_button.grid(row=1, column=2, sticky='e', padx=(10, 0))
-        ttk.Label(radio, text='6 Ziffern eingeben, z. B. 124325, dann Enter').grid(
-            row=2, column=0, columnspan=2, sticky='w', pady=(10, 4))
-        validate = self.root.register(lambda value: len(value) <= 6 and
-                                      all(c in '0123456789' for c in value))
-        self.quick_entry = ttk.Entry(radio, width=9, font=('Consolas', 18),
-                                     validate='key', validatecommand=(validate, '%P'))
-        self.quick_entry.grid(row=3, column=0, sticky='w')
-        self.quick_entry.bind('<Return>', self.enter_active)
-        self.quick_entry.bind('<KP_Enter>', self.enter_active)
-
-        self.build_squawk_panel(self.quick_panel)
-
-        atis = ttk.LabelFrame(self.quick_panel, text='ATIS', padding=10)
-        atis.pack(fill='x', pady=(10, 0))
-        self.preset_buttons = []
-        for index in range(3):
-            button = ttk.Button(atis, command=lambda index=index: self.select_atis(index))
-            button.grid(row=index, column=0, sticky='ew', pady=2)
-            ttk.Button(atis, text='Bearbeiten', command=lambda index=index: self.edit_atis(index)
-                       ).grid(row=index, column=1, padx=(8, 0))
-            self.preset_buttons.append(button)
-        atis.columnconfigure(0, weight=1)
-        self.refresh_presets()
-        ttk.Checkbutton(self.quick_panel, text='Immer im Vordergrund', variable=self.topmost,
-                        command=lambda: self.root.attributes('-topmost', self.topmost.get())
-                        ).pack(anchor='w', pady=(8, 0))
-
-    def show_view(self):
-        if self.quick_view.get():
-            self.tabs.pack_forget()
-            self.quick_panel.pack(fill='both', expand=True)
-            self.root.minsize(450, 510)
-            self.root.geometry('510x550')
-            self.quick_entry.focus_set()
-        else:
-            self.quick_panel.pack_forget()
-            self.tabs.pack(fill='both', expand=True)
-            self.root.minsize(650, 520)
-            self.root.geometry('780x620')
-
-    def change_view(self):
-        self.show_view()
-        self.save_settings(self.presets)
-
-    def save_settings(self, presets):
-        data = {'view': 'quick' if self.quick_view.get() else 'standard',
-                'simbrief_account': self.simbrief_account,
-                'atis': [(label, f'{hz / 1e6:.3f}') if hz is not None else ('', '')
-                         for label, hz in presets]}
-        try:
-            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            temporary = SETTINGS_FILE.with_suffix('.tmp')
-            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-            temporary.replace(SETTINGS_FILE)
-        except OSError as error:
-            self.note.set(f'Einstellungen konnten nicht gespeichert werden: {error}')
-            return False
-        return True
-
-    def refresh_presets(self):
-        ready = self.com1_ready()
-        for button in self.flight_buttons:
-            button.configure(state='normal' if ready else 'disabled')
-        self.swap_button.configure(state='normal' if ready and self.standby_ready() else 'disabled')
-        for index, (button, (label, hz)) in enumerate(zip(self.preset_buttons, self.presets)):
-            button.configure(text=f'{label}  {hz / 1e6:.3f}' if hz is not None
-                             else f'ATIS {index + 1} · frei',
-                             state='normal' if ready and hz is not None else 'disabled')
-
-    def show_flight_frequencies(self):
-        if self.flight_window is not None:
-            self.flight_window.lift()
-            return
-        window = tk.Toplevel(self.root)
-        self.flight_window = window
-        window.title('RadioPilot · Flugfrequenzen')
-        window.geometry('480x510')
-        controls = ttk.Frame(window, padding=8)
-        controls.pack(fill='x')
-        self.flight_load_button = ttk.Button(controls, text='Flug aus SimBrief laden',
-                                             command=self.load_flight_frequencies)
-        self.flight_load_button.pack(side='left')
-        ttk.Button(controls, text='Konto ändern', command=self.set_simbrief_account).pack(side='right')
-        ttk.Label(window, textvariable=self.flight_status, wraplength=440, padding=8).pack(fill='x')
-        canvas = tk.Canvas(window, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(window, orient='vertical', command=canvas.yview)
-        scrollbar.pack(side='right', fill='y')
-        canvas.pack(side='left', fill='both', expand=True)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        self.flight_rows = ttk.Frame(canvas, padding=8)
-        frame_id = canvas.create_window((0, 0), window=self.flight_rows, anchor='nw')
-        self.flight_rows.bind('<Configure>', lambda event: canvas.configure(scrollregion=canvas.bbox('all')))
-        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(frame_id, width=event.width))
-
-        def close():
-            self.flight_buttons.clear()
-            self.flight_window = None
-            window.destroy()
-
-        window.protocol('WM_DELETE_WINDOW', close)
-        if self.flight_loading:
-            self.flight_load_button.configure(state='disabled')
-        self.render_flight_frequencies()
-
-    def set_simbrief_account(self):
-        account = simpledialog.askstring('SimBrief-Konto', 'SimBrief-Benutzername oder Pilot-ID',
-                                         initialvalue=self.simbrief_account, parent=self.flight_window)
-        if not account or not account.strip():
-            return False
-        current = self.simbrief_account
-        self.simbrief_account = account.strip()
-        if self.save_settings(self.presets):
-            return True
-        self.simbrief_account = current
-        return False
-
-    def load_flight_frequencies(self):
-        if self.flight_loading:
-            return
-        if not self.simbrief_account and not self.set_simbrief_account():
-            return
-        self.flight_airports = []
-        self.flight_frequencies = None
-        self.flight_loading = True
-        self.flight_load_button.configure(state='disabled')
-        self.flight_status.set('Flugplan wird aus SimBrief geladen …')
-        self.render_flight_frequencies()
-        account = self.simbrief_account
-
-        def fetch():
-            try:
-                airports = fetch_simbrief(account)
-            except (OSError, HTTPException, ValueError, TypeError, AttributeError) as error:
-                self.flight_inbox.put(('SimBrief', None, str(error)))
-                return
-            self.flight_inbox.put(('SimBrief', airports, None))
-            try:
-                frequencies = fetch_airport_frequencies(icao for _, icao in airports)
-            except (OSError, HTTPException, ValueError, csv.Error) as error:
-                self.flight_inbox.put(('OurAirports', None, str(error)))
-            else:
-                self.flight_inbox.put(('OurAirports', frequencies, None))
-
-        Thread(target=fetch, daemon=True).start()
-
-    def check_flight_frequencies(self):
-        try:
-            source, result, error = self.flight_inbox.get_nowait()
-        except Empty:
-            return
-
-        if source == 'SimBrief' and error is None:
-            self.flight_airports = result
-            self.flight_status.set('SimBrief-Flugplan geladen. Frequenzen werden aus OurAirports geladen …')
-        else:
-            self.flight_loading = False
-            if self.flight_window is not None:
-                self.flight_load_button.configure(state='normal')
-            if error is not None:
-                self.flight_status.set(f'{source}: {error}')
-            else:
-                self.flight_frequencies = result
-                self.flight_status.set(
-                    'Flugplan von SimBrief · Frequenzen aus OurAirports. '
-                    'Übernahme auf COM 1 bei aktiver MSFS-Verbindung.'
-                )
-        self.render_flight_frequencies()
-
-    def render_flight_frequencies(self):
-        if self.flight_window is None:
-            return
-        for row in self.flight_rows.winfo_children():
-            row.destroy()
-        self.flight_buttons.clear()
-        for role, icao in self.flight_airports:
-            ttk.Label(self.flight_rows, text=f'{role} · {icao}', font=('Segoe UI', 11, 'bold')
-                      ).pack(anchor='w', pady=(7, 2))
-            if self.flight_frequencies is None:
-                continue
-            rows = self.flight_frequencies.get(icao, ())
-            if not rows:
-                ttk.Label(self.flight_rows, text='Keine COM-Frequenzen bei OurAirports erfasst.'
-                          ).pack(anchor='w')
-            for service, description, hz in sorted(
-                    rows, key=lambda row: ('ATIS' not in row[0].upper(), row[0].casefold(), row[2], row[1])):
-                line = ttk.Frame(self.flight_rows)
-                line.pack(fill='x', pady=1)
-                name = ' · '.join(dict.fromkeys(part for part in (service, description) if part))
-                text = f'{hz / 1e6:.3f}  {name}'.rstrip()
-                ttk.Label(line, text=text, wraplength=325).pack(side='left', fill='x', expand=True)
-                button = ttk.Button(line, text='Auf COM 1',
-                                    command=lambda hz=hz: self.quick_tune(hz, atis=True))
-                button.pack(side='right', padx=(6, 0))
-                self.flight_buttons.append(button)
-
-        self.refresh_presets()
-
-    def edit_atis(self, index):
-        dialog = tk.Toplevel(self.root)
-        dialog.title(f'ATIS {index + 1} bearbeiten')
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        content = ttk.Frame(dialog, padding=12)
-        content.pack(fill='both', expand=True)
-        label, hz = self.presets[index]
-        fields = []
-        for row, (caption, value) in enumerate([
-            ('Beschriftung', label), ('Frequenz', f'{hz / 1e6:.3f}' if hz is not None else '')
-        ]):
-            ttk.Label(content, text=caption).grid(row=row, column=0, sticky='w', pady=3)
-            entry = ttk.Entry(content, width=20)
-            entry.insert(0, value)
-            entry.grid(row=row, column=1, padx=(8, 0))
-            fields.append(entry)
-        error = tk.StringVar()
-        ttk.Label(content, textvariable=error, wraplength=310).grid(
-            row=2, column=0, columnspan=2, sticky='w', pady=4)
-
-        def save(preset):
-            presets = self.presets.copy()
-            presets[index] = preset
-            if self.save_settings(presets):
-                self.presets = presets
-                self.refresh_presets()
-                dialog.destroy()
-            else:
-                error.set(self.note.get())
-
-        def submit(event=None):
-            caption = fields[0].get().strip()
-            if not caption or len(caption) > 24:
-                error.set('Beschriftung mit 1 bis 24 Zeichen eingeben.')
-                return
-            try:
-                hz = frequency(fields[1].get())
-            except ValueError as exc:
-                error.set(str(exc))
-                return
-            save((caption, hz))
-
-        ttk.Button(content, text='Entfernen', command=lambda: save(('', None))).grid(
-            row=3, column=0, sticky='w')
-        ttk.Button(content, text='Speichern', command=submit).grid(row=3, column=1, sticky='e')
-        dialog.bind('<Return>', submit)
-        dialog.bind('<Escape>', lambda event: dialog.destroy())
-        dialog.wait_visibility()
-        dialog.grab_set()
-        fields[0].focus_set()
-
-    def com1_ready(self):
-        active = self.sim.values.get(1, 0)
-        return (bool(self.sim.handle.value) and 118000000 <= active <= 136990000
-                and time.monotonic() - self.sim.last.get(1, 0) < 4
-                and self.quick_pending is None and not ({1, 2} & self.pending.keys()))
-
-    def standby_ready(self):
-        standby = self.sim.values.get(2, 0)
-        return (118000000 <= standby <= 136990000
-                and time.monotonic() - self.sim.last.get(2, 0) < 4)
-
-    def swap_quick(self):
-        if not (self.com1_ready() and self.standby_ready()):
-            self.note.set('Zum Tauschen braucht COM 1 aktuelle ACTIVE- und STBY-Daten.')
-            return
-        active = round(self.sim.values[1])
-        standby = round(self.sim.values[2])
-        if active == standby:
-            self.note.set('ACTIVE und STBY sind bereits gleich.')
-            return
-        started = time.monotonic()
-        if self.send('COM_STBY_RADIO_SWAP'):
-            self.quick_pending = ({1: standby, 2: active}, started, started + 4)
-            self.note.set('COM 1 tauscht ACTIVE und STBY …')
-            self.refresh_presets()
-
-    def enter_active(self, event=None):
-        value = self.quick_entry.get()
-        if len(value) != 6:
-            self.note.set('Genau sechs Ziffern eingeben, z. B. 124325.')
-            return 'break'
-        try:
-            hz = frequency(value)
-        except ValueError as error:
-            self.note.set(str(error))
-            return 'break'
-        if self.quick_tune(hz):
-            self.quick_entry.delete(0, 'end')
-        return 'break'
-
-    def select_atis(self, index):
-        _, hz = self.presets[index]
-        if hz is not None:
-            self.quick_tune(hz, atis=True)
-        self.quick_entry.focus_set()
-
-    def quick_tune(self, hz, atis=False):
-        if not self.com1_ready():
-            self.note.set('COM 1 braucht aktuelle Live-Daten und darf keinen Wechsel ausführen.')
-            return False
-        active = int(round(self.sim.values[1]))
-        if active == hz:
-            self.note.set('COM 1 ist bereits auf dieser Frequenz.')
-            return True
-
-        started = time.monotonic()
-        targets = {1: hz}
-        if atis:
-            if not self.send('COM_STBY_RADIO_SET_HZ', active):
-                return False
-            targets[2] = active
-        if not self.send('COM_RADIO_SET_HZ', hz):
-            if atis:
-                self.quick_pending = ({2: active}, started, started + 4)
-                self.note.set('ACTIVE konnte nicht gesetzt werden. STBY im Cockpit prüfen.')
-            return False
-        self.quick_pending = (targets, started, started + 4)
-        self.note.set('COM 1 wird umgestellt …')
-        return True
-
-    def check_quick_tune(self, now):
-        if self.quick_pending is None:
-            return
-        targets, started, deadline = self.quick_pending
-        if all(self.sim.last.get(index, 0) >= started
-               and abs(self.sim.values[index] - hz) < 1 for index, hz in targets.items()):
-            if 1 in targets:
-                self.note.set('COM 1 vom Simulator bestätigt.')
-            self.quick_pending = None
-        elif not self.sim.handle.value or now > deadline:
-            self.note.set('COM 1: Keine vollständige Bestätigung. ACTIVE und STBY im Cockpit prüfen.')
-            self.quick_pending = None
-
-    def button(self,parent,text,command):
-        b=ttk.Button(parent,text=text,command=command,state='disabled'); self.buttons.append(b); return b
-    def logging(self,s):
-        self.log.configure(state='normal'); self.log.insert('end',time.strftime('%H:%M:%S ')+s+'\n'); self.log.see('end'); self.log.configure(state='disabled')
-    def connect(self):
-        self.pending.clear()
-        self.quick_pending = None
-        try: self.sim.connect(); self.note.set('Verbindung geöffnet, warte auf Live-Daten.'); self.logging('Verbindung geöffnet.')
-        except Exception as e: self.note.set(str(e)); self.logging(str(e))
-    def disconnect(self):
-        self.sim.close()
-        self.pending.clear()
-        self.quick_pending = None
-        self.note.set('Getrennt.')
-    def send(self,event,value=0):
-        try: self.sim.send(event,value); self.logging(f'Gesendet: {event} {value}'); self.note.set('Befehl gesendet. Live-Anzeige zur Kontrolle beachten.'); return True
-        except Exception as e: self.note.set(str(e)); self.logging(str(e)); return False
-    def tune(self,i,active):
-        if i == 1 and self.quick_pending is not None:
-            return
-        try: hz=frequency(self.entries[i].get())
-        except ValueError as e: self.note.set(str(e)); return
-        prefix='COM' if i==1 else f'COM{i}'
-        if self.send(prefix+('_RADIO_SET_HZ' if active else '_STBY_RADIO_SET_HZ'),hz):
-            self.pending[(i-1)*2+(1 if active else 2)]=(hz,time.monotonic()+4)
-    def setsq(self, event=None):
-        try:
-            code = squawk(self.squawk_input.get())
-        except ValueError as error:
-            self.note.set(str(error))
-        else:
-            if self.send('XPNDR_SET', code):
-                self.pending[7] = (code, time.monotonic() + 4)
-        return 'break'
-    def tick(self):
-        try:
-            self.sim.poll(); now=time.monotonic(); live=bool(self.sim.last) and now-max(self.sim.last.values())<4
-            self.status.set('LIVE · SimConnect' if live else ('Verbunden · warte auf Daten' if self.sim.handle.value else 'Nicht verbunden'))
-            for b in self.buttons: b.configure(state='normal' if live else 'disabled')
-            for i in range(1,10):
-                v=self.sim.values.get(i); fresh=v is not None and now-self.sim.last[i]<4
-                self.raw.item(str(i),values=(f'{v:g}' if v is not None else '—',f'{now-self.sim.last[i]:.1f} s' if v is not None else '—'))
-                if i<=6: self.labels[((i-1)//2+1,(i-1)%2)].set(('DATA / 0' if v==0 else f'{v/1e6:.3f}') if fresh else '---.---')
-                if i==7: self.sq.set(f'{int(v):04X}' if fresh else '----')
-                if i==8: self.mode.set('Sim-Transponderstatus (Enum): '+(str(int(v)) if fresh else '—'))
-            for i,(target,deadline) in list(self.pending.items()):
-                if i in self.sim.values and abs(self.sim.values[i]-target)<1:
-                    self.logging('Live bestätigt: '+self.sim.variables[i-1][0]); self.note.set('Wert vom Simulator bestätigt.'); del self.pending[i]
-                elif now>deadline:
-                    self.logging('Keine Bestätigung: '+self.sim.variables[i-1][0]); self.note.set('Keine Live-Bestätigung. Cockpit und Diagnose prüfen.'); del self.pending[i]
-            self.check_quick_tune(now)
-            if self.quick_pending is not None:
-                for button in self.com1_buttons:
-                    button.configure(state='disabled')
-            self.refresh_presets()
-            while self.sim.errors: self.logging(self.sim.errors.pop(0))
-        except Exception as e: self.logging(str(e)); self.sim.close()
-        try:
-            self.check_flight_frequencies()
-        finally:
-            self.root.after(200,self.tick)
-    def quit(self): self.sim.close(); self.root.destroy()
-
-if __name__=='__main__':
-    root=tk.Tk(); App(root); root.mainloop()
+if __name__=="__main__":
+    main()
