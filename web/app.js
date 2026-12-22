@@ -128,6 +128,7 @@ function pad(t){
  const opts=['1-active','1-standby','2-active','2-standby','3-active','3-standby','squawk'];
  modal('pad','Ziffernblock',`<select id="target" aria-label="Eingabeziel">${opts.map(v=>`<option value="${v}" ${v===t?'selected':''}>${v==='squawk'?'Squawk':'COM'+v.replace('-',' · ').toUpperCase()}</option>`).join('')}</select><div id="typed" class="display"></div><div class="grid">${[1,2,3,4,5,6,7,8,9,'CLR',0,'⌫'].map(k=>button('key:'+k,k,'',target==='squawk'&&[8,9].includes(k))).join('')}</div><div class="line">${button('enter','Übernehmen','on')}</div><small id="hint"></small>`);
  $('target').onchange=e=>pad(e.target.value);key('');
+ document.querySelector('[data-cmd="key:1"]').focus({preventScroll:true});
 }
 function key(k){
  const sq=target==='squawk',len=sq?4:6;

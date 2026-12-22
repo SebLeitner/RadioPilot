@@ -1,13 +1,13 @@
 """One authoritative console per server, shared by every browser."""
 import asyncio
 from collections import deque
-from contextlib import suppress
 import ipaddress
 import json
 import logging
 from pathlib import Path
 import socket
 import time
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
@@ -41,18 +41,23 @@ def settings(folder):
                 account=data.get("account",legacy.get("simbrief_account","")), autostart=data.get("autostart",False))
 
 
+@lru_cache(maxsize=1)
+def local_names():
+    return {"localhost",socket.gethostname().lower(),socket.getfqdn().lower()}
+
+
 def permitted(req):
     # Only the local machine's own IPv4 addresses and names, never arbitrary Host headers.
     try:
         host = urlsplit("//"+req.host)
         name = host.hostname
-        allowed = {"localhost",socket.gethostname().lower(),socket.getfqdn().lower()}
+        allowed = local_names()
         local = req.transport.get_extra_info("sockname")[0]
         if name not in allowed and name != local:
             return False
         if host.username or host.path or host.query or host.fragment:
             return False
-        if name != "localhost" and name not in allowed and not ipaddress.ip_address(name).is_private:
+        if name not in allowed and not (ipaddress.ip_address(name).is_private or ipaddress.ip_address(name) in ipaddress.ip_network("100.64.0.0/10")):
             return False
         origin = req.headers.get("Origin")
         return (not origin and req.path!="/ws") or origin=="http://"+req.host or origin=="https://"+req.host
@@ -67,6 +72,7 @@ class Hub:
         self.route, self.reg = ["","",""], ""
         self.db, self.near, self.history = {}, [], deque(maxlen=18)
         self.last_pos, self.last_near = None, 0
+        self.last_status = None
         self.clients = set()
         self.flight_info, self.db_info = "", ""
         self.loading = False
@@ -189,7 +195,10 @@ class Hub:
             data = json.dumps(self.snapshot(),allow_nan=False)
             if data!=last:
                 last=data
-                self.status(self.radio.status, self.radio.online)
+                status = (self.radio.status,self.radio.online)
+                if status != self.last_status:
+                    self.last_status = status
+                    self.status(*status)
                 if self.clients:
                     await asyncio.gather(*(self.send(c,data) for c in tuple(self.clients)))
             await asyncio.sleep(.1)

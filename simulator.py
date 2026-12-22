@@ -42,6 +42,7 @@ class Sim:
         self.events = {}
         self.values = {}
         self.last = {}
+        self.sequence = {}
         self.errors = []
         self.variables = [(f'COM {kind} FREQUENCY:{i}', 'Hz') for i in range(1,4) for kind in ('ACTIVE','STANDBY')] + [('TRANSPONDER CODE:1','BCO16'),('L:A32NX_TRANSPONDER_MODE','Number'),('TRANSPONDER IDENT','Bool')]
         self.variables += [(f'COM {kind}:{i}', 'Bool') for i in range(1,4) for kind in ('RECEIVE','TRANSMIT')]
@@ -85,7 +86,7 @@ class Sim:
         if self.handle.value:
             try: self.call('Close', self.handle)
             except Exception: pass
-        self.handle = C.c_void_p(); self.events.clear(); self.values.clear(); self.last.clear()
+        self.handle = C.c_void_p(); self.events.clear(); self.values.clear(); self.last.clear(); self.sequence.clear()
 
     def send(self,name,value=0):
         if not self.handle.value: raise RuntimeError('Nicht verbunden.')
@@ -109,6 +110,7 @@ class Sim:
             if typ==8 and len(data)>=48:
                 req=struct.unpack_from('<I',data,12)[0]
                 if 1<=req<=len(self.variables):
+                    self.sequence[req] = self.sequence.get(req, 0) + 1
                     self.values[req]=struct.unpack_from('<d',data,40)[0]; self.last[req]=time.monotonic()
 
 

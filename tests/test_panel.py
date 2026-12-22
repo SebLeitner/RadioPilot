@@ -59,6 +59,7 @@ class Logic(unittest.TestCase):
             c.command(dict(op="swap"))
         c.sim=Mock()
         c.sim.errors=[]
+        c.sim.sequence={1:1,2:1,3:1,4:1}
         c.sim.values={1:121975000,2:118700000,3:123125000,4:122800000}
         c.sim.last={k:time.monotonic() for k in c.sim.values}
         c.tick()
@@ -72,11 +73,14 @@ class Logic(unittest.TestCase):
         c.sim.values.update({1:122800000,2:121975000})
         c.tick()
         self.assertIn("COM1",c.pending)
-        c.sim.last={k:time.monotonic() for k in c.sim.values}
+        c.sim.sequence[1]+=1
+        c.tick()
+        self.assertIn("COM1",c.pending)
+        c.sim.sequence[2]+=1
         c.tick()
         self.assertNotIn("COM1",c.pending)
         self.assertIn("COM2",c.pending)
-        c.pending["COM2"]=({3:122800000},time.monotonic()-5)
+        c.pending["COM2"]=({3:122800000},time.monotonic()-5,{3:1})
         c.tick()
         self.assertIn("Keine Bestätigung",c.last_error)
 

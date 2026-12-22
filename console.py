@@ -21,7 +21,6 @@ class Console:
         self.sim = Sim()
         self.demo = demo
         self.v = {}
-        self.history = []
         self.pending = {}
         self.try_at = self.opened = self.ident_until = 0
         self.status = "Demo" if demo else "Warte auf MSFS"
@@ -60,8 +59,8 @@ class Console:
             self.status = "DLL fehlt" if "dll" in str(exc).lower() else "Warte auf MSFS"
             self.last_error = str(exc)
             self.v = {}
-        for key,(target,since) in list(self.pending.items()):
-            if all(self.sim.last.get(k,0)>=since and self.v.get(k)==val for k,val in target.items()):
+        for key,(target,since,previous) in list(self.pending.items()):
+            if all(self.sim.sequence.get(k,0)>previous[k] and self.v.get(k)==val for k,val in target.items()):
                 del self.pending[key]
             elif not self.online or now-since>4:
                 del self.pending[key]
@@ -126,11 +125,12 @@ class Console:
             self.v.update(target)
             return
         started = time.monotonic()
+        previous = {k:self.sim.sequence.get(k,0) for k in target}
         if op=="mode":
             self.sim.mode(val)
         for event, data in events:
             self.sim.send(event,data)
-        self.pending[key] = (target,started)
+        self.pending[key] = (target,started,previous)
 
     def state(self):
         radios = []
